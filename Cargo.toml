@@ -143,12 +143,12 @@ lto = "thin"
 
 [workspace.dependencies]
 # Stark Backend
-openvm-stark-backend = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview", default-features = false }
-openvm-stark-sdk = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview", default-features = false }
-openvm-cpu-backend = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview", default-features = false }
-openvm-cuda-backend = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview", default-features = false }
-openvm-cuda-builder = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview", default-features = false }
-openvm-cuda-common = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview", default-features = false }
+openvm-stark-backend = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1", default-features = false }
+openvm-stark-sdk = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1", default-features = false }
+openvm-cpu-backend = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1", default-features = false }
+openvm-cuda-backend = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1", default-features = false }
+openvm-cuda-builder = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1", default-features = false }
+openvm-cuda-common = { version = "2.0.0", git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1", default-features = false }
 
 # OpenVM
 openvm-decoder = { version = "2.0.0", path = "crates/toolchain/decoder", default-features = false }
@@ -355,5 +355,5 @@ ignored = [
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(openvm_intrinsics)', 'cfg(target_os, values("openvm"))'] }
 
 [patch."https://github.com/openvm-org/stark-backend.git"]
-openvm-cuda-common = { git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview" }
-openvm-cuda-builder = { git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.1.0-preview" }
+openvm-cuda-common = { git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1" }
+openvm-cuda-builder = { git = "https://github.com/han0110/stark-backend.git", branch = "patch/v2.0.1" }

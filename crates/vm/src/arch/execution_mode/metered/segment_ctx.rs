@@ -1,7 +1,6 @@
 use bytesize::ByteSize;
+use itertools::izip;
 use openvm_instructions::metering::SEGMENT_CHECK_INSNS;
-#[cfg(feature = "metrics")]
-use openvm_stark_backend::memory_metering::INTERACTION_MEMORY_OVERHEAD;
 use openvm_stark_backend::memory_metering::{ProvingMemoryConfig, ProvingMemoryCounts};
 use serde::{Deserialize, Serialize};
 
@@ -30,10 +29,15 @@ pub struct SegmentationLimits {
 struct ProvingMemoryConfigSerde {
     base_field_size: usize,
     extension_degree: usize,
+    digest_size: usize,
     log_blowup: usize,
     l_skip: usize,
+    log_stacked_height: usize,
+    k_whir: usize,
     max_constraint_degree: usize,
+    cache_stacked_matrix: bool,
     cache_rs_code_matrix: bool,
+    zerocheck_save_memory: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +46,7 @@ pub struct SegmentationConfig {
     widths: Vec<usize>,
     interactions: Vec<usize>,
     need_rot: Vec<bool>,
+    constraint_eval_buffers: Vec<usize>,
     max_trace_height: u32,
     max_memory: usize,
     max_interactions: u32,
@@ -55,12 +60,14 @@ impl SegmentationConfig {
         widths: Vec<usize>,
         interactions: Vec<usize>,
         need_rot: Vec<bool>,
+        constraint_eval_buffers: Vec<usize>,
         limits: SegmentationLimits,
         memory_config: ProvingMemoryConfig,
     ) -> Self {
         assert_eq!(air_names.len(), widths.len());
         assert_eq!(air_names.len(), interactions.len());
         assert_eq!(air_names.len(), need_rot.len());
+        assert_eq!(air_names.len(), constraint_eval_buffers.len());
         assert!(
             limits.max_trace_height_bits < u32::BITS as u8,
             "max_trace_height_bits must be less than {}",
@@ -80,6 +87,7 @@ impl SegmentationConfig {
             widths,
             interactions,
             need_rot,
+            constraint_eval_buffers,
             max_trace_height,
             max_memory: limits.max_memory,
             max_interactions: limits.max_interactions,
@@ -123,6 +131,7 @@ struct VariableAir {
     width: usize,
     interactions: usize,
     need_rot: bool,
+    constraint_eval_buffer: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +199,10 @@ struct MeteredCounts {
     interaction_cells_unpadded: usize,
     /// Metered row-interaction slots from padding rows.
     interaction_cells_padding: usize,
+    /// Constraint eval buffer size without padding.
+    constraint_eval_buffers_unpadded: usize,
+    /// Constraint eval buffer size from padding.
+    constraint_eval_buffers_padding: usize,
 }
 
 struct MeteredMemoryBreakdown {
@@ -210,21 +223,27 @@ impl SegmentationCtx {
         assert_eq!(trace_heights.len(), config.widths.len());
         assert_eq!(trace_heights.len(), config.interactions.len());
         assert_eq!(trace_heights.len(), config.need_rot.len());
+        assert_eq!(trace_heights.len(), config.constraint_eval_buffers.len());
 
         let mut variable_airs = Vec::with_capacity(trace_heights.len());
         let mut constant_main_with_rot = 0;
         let mut constant_main_without_rot = 0;
         let mut constant_interaction_cells = 0;
+        let mut constant_constraint_eval_cells = 0;
         let mut constant_total_interactions = 0;
 
-        for (air_idx, ((((&height, &width), &interactions), &is_constant), &need_rot)) in
-            trace_heights
-                .iter()
-                .zip(config.widths.iter())
-                .zip(config.interactions.iter())
-                .zip(is_trace_height_constant.iter())
-                .zip(config.need_rot.iter())
-                .enumerate()
+        for (
+            air_idx,
+            (&height, &width, &interactions, &is_constant, &need_rot, &constraint_eval_buffer),
+        ) in izip!(
+            trace_heights,
+            &config.widths,
+            &config.interactions,
+            is_trace_height_constant,
+            &config.need_rot,
+            &config.constraint_eval_buffers
+        )
+        .enumerate()
         {
             if is_constant {
                 let padded_height = next_power_of_two_or_zero(height as usize);
@@ -235,6 +254,7 @@ impl SegmentationCtx {
                     constant_main_without_rot += main_cells;
                 }
                 constant_interaction_cells += padded_height * interactions;
+                constant_constraint_eval_cells += padded_height * constraint_eval_buffer;
                 constant_total_interactions += add_one_or_zero(height) as u64 * interactions as u64;
             } else {
                 variable_airs.push(VariableAir {
@@ -242,6 +262,7 @@ impl SegmentationCtx {
                     width,
                     interactions,
                     need_rot,
+                    constraint_eval_buffer,
                 });
             }
         }
@@ -261,6 +282,7 @@ impl SegmentationCtx {
                 constant_main_with_rot,
                 constant_main_without_rot,
                 constant_interaction_cells,
+                constant_constraint_eval_cells,
             ),
             constant_total_interactions,
         }
@@ -312,17 +334,19 @@ impl SegmentationCtx {
         main_cnt_with_rot: usize,
         main_cnt_no_rot: usize,
         interaction_cells: usize,
+        constraint_eval_cells: usize,
     ) -> (
         usize, /* memory */
         usize, /* main */
-        usize, /* interaction */
+        usize, /* secondary */
     ) {
         let estimate = self.config.memory_config.estimate(ProvingMemoryCounts::new(
             main_cnt_with_rot,
             main_cnt_no_rot,
             interaction_cells,
+            constraint_eval_cells,
         ));
-        (estimate.total, estimate.main, estimate.interaction)
+        (estimate.total, estimate.main, estimate.secondary_peak)
     }
 
     /// Sum padded main trace cells and interaction cells across all chips, splitting main
@@ -332,14 +356,19 @@ impl SegmentationCtx {
         debug_assert_eq!(trace_heights.len(), self.config.widths.len());
         debug_assert_eq!(trace_heights.len(), self.config.interactions.len());
         debug_assert_eq!(trace_heights.len(), self.config.need_rot.len());
+        debug_assert_eq!(
+            trace_heights.len(),
+            self.config.constraint_eval_buffers.len()
+        );
 
         let mut counts = MeteredCounts::default();
-        for (((&height, &width), &interactions), &need_rot) in trace_heights
-            .iter()
-            .zip(self.config.widths.iter())
-            .zip(self.config.interactions.iter())
-            .zip(self.config.need_rot.iter())
-        {
+        for (&height, &width, &interactions, &need_rot, &constraint_eval_buffer) in izip!(
+            trace_heights,
+            &self.config.widths,
+            &self.config.interactions,
+            &self.config.need_rot,
+            &self.config.constraint_eval_buffers
+        ) {
             let padded_height = next_power_of_two_or_zero(height as usize);
             let unpadded_height = height as usize;
             let padding_height = padded_height - unpadded_height;
@@ -356,6 +385,8 @@ impl SegmentationCtx {
             }
             counts.interaction_cells_unpadded += unpadded_height * interactions;
             counts.interaction_cells_padding += padding_height * interactions;
+            counts.constraint_eval_buffers_unpadded += unpadded_height * constraint_eval_buffer;
+            counts.constraint_eval_buffers_padding += padding_height * constraint_eval_buffer;
         }
         counts
     }
@@ -363,20 +394,26 @@ impl SegmentationCtx {
     /// Sum padded main trace cells and interaction cells across all chips, splitting main
     /// cells by per-AIR `need_rot`.
     #[inline(always)]
-    fn calculate_cell_counts(&self, trace_heights: &[u32]) -> (usize, usize, usize) {
+    fn calculate_cell_counts(&self, trace_heights: &[u32]) -> (usize, usize, usize, usize) {
         debug_assert_eq!(trace_heights.len(), self.config.widths.len());
         debug_assert_eq!(trace_heights.len(), self.config.interactions.len());
         debug_assert_eq!(trace_heights.len(), self.config.need_rot.len());
+        debug_assert_eq!(
+            trace_heights.len(),
+            self.config.constraint_eval_buffers.len()
+        );
 
         let mut main_cnt_with_rot = 0;
         let mut main_cnt_no_rot = 0;
         let mut interaction_cells = 0;
-        for (((&height, &width), &interactions), &need_rot) in trace_heights
-            .iter()
-            .zip(self.config.widths.iter())
-            .zip(self.config.interactions.iter())
-            .zip(self.config.need_rot.iter())
-        {
+        let mut constraint_eval_cells = 0;
+        for (&height, &width, &interactions, &need_rot, &constraint_eval_buffer) in izip!(
+            trace_heights,
+            &self.config.widths,
+            &self.config.interactions,
+            &self.config.need_rot,
+            &self.config.constraint_eval_buffers
+        ) {
             let padded_height = next_power_of_two_or_zero(height as usize);
             let main_cells = padded_height * width;
             if need_rot {
@@ -385,8 +422,14 @@ impl SegmentationCtx {
                 main_cnt_no_rot += main_cells;
             }
             interaction_cells += padded_height * interactions;
+            constraint_eval_cells += padded_height * constraint_eval_buffer;
         }
-        (main_cnt_with_rot, main_cnt_no_rot, interaction_cells)
+        (
+            main_cnt_with_rot,
+            main_cnt_no_rot,
+            interaction_cells,
+            constraint_eval_cells,
+        )
     }
 
     /// Calculate total memory in bytes based on trace heights and widths.
@@ -399,9 +442,14 @@ impl SegmentationCtx {
         usize, /* main */
         usize, /* interaction */
     ) {
-        let (main_cnt_with_rot, main_cnt_no_rot, interaction_cells) =
+        let (main_cnt_with_rot, main_cnt_no_rot, interaction_cells, constraint_eval_cells) =
             self.calculate_cell_counts(trace_heights);
-        self.counts_to_memory(main_cnt_with_rot, main_cnt_no_rot, interaction_cells)
+        self.counts_to_memory(
+            main_cnt_with_rot,
+            main_cnt_no_rot,
+            interaction_cells,
+            constraint_eval_cells,
+        )
     }
 
     #[inline(always)]
@@ -410,11 +458,13 @@ impl SegmentationCtx {
             counts.main_unpadded_with_rot,
             counts.main_unpadded_no_rot,
             counts.interaction_cells_unpadded,
+            counts.constraint_eval_buffers_unpadded,
         ));
         let total = self.config.memory_config.estimate(ProvingMemoryCounts::new(
             counts.main_unpadded_with_rot + counts.main_padding_with_rot,
             counts.main_unpadded_no_rot + counts.main_padding_no_rot,
             counts.interaction_cells_unpadded + counts.interaction_cells_padding,
+            counts.constraint_eval_buffers_unpadded + counts.constraint_eval_buffers_padding,
         ));
 
         MeteredMemoryBreakdown {
@@ -491,22 +541,24 @@ impl SegmentationCtx {
                 counts.main_cells_without_rot += main_cells;
             }
             counts.interaction_cells += padded_height * air.interactions;
+            counts.constraint_eval_cells += padded_height * air.constraint_eval_buffer;
             total_interactions += add_one_or_zero(height) as u64 * air.interactions as u64;
         }
 
-        let (total_memory, main_memory, interaction_memory) = self.counts_to_memory(
+        let (total_memory, main_memory, secondary_memory) = self.counts_to_memory(
             counts.main_cells_with_rot,
             counts.main_cells_without_rot,
             counts.interaction_cells,
+            counts.constraint_eval_cells,
         );
         if total_memory > self.config.max_memory {
             tracing::info!(
-                "overshoot: instret {:10} | total memory ({:5}) > max ({:5}) | main ({:5}) | interaction ({:5})",
+                "overshoot: instret {:10} | total memory ({:5}) > max ({:5}) | main ({:5}) | secondary ({:5})",
                 instret,
                 ByteSize::b(total_memory as u64),
                 ByteSize::b(self.config.max_memory as u64),
                 ByteSize::b(main_memory as u64),
-                ByteSize::b(interaction_memory as u64),
+                ByteSize::b(secondary_memory as u64),
             );
             return Some(SegmentationTrigger::Memory);
         }
@@ -697,7 +749,7 @@ impl SegmentationCtx {
         trace_heights: &[u32],
     ) {
         let (max_trace_height, air_name) = self.calculate_max_trace_height_with_name(trace_heights);
-        let (total_memory, main_memory, interaction_memory) =
+        let (total_memory, main_memory, secondary_memory) =
             self.calculate_total_memory(trace_heights);
         let total_interactions = self.calculate_total_interactions(trace_heights);
         let utilization = self.calculate_memory_utilization(trace_heights);
@@ -711,7 +763,7 @@ impl SegmentationCtx {
             num_insns,
             ByteSize::b(total_memory as u64),
             ByteSize::b(main_memory as u64),
-            ByteSize::b(interaction_memory as u64),
+            ByteSize::b(secondary_memory as u64),
             total_interactions,
             max_trace_height,
             air_name,
@@ -747,26 +799,42 @@ impl SegmentationCtx {
         let counts = self.calculate_count_breakdown(trace_heights);
         let memory = self.calculate_memory_breakdown(&counts);
         let padding = memory.total - memory.unpadded;
+        let estimate = self.config.memory_config.estimate(ProvingMemoryCounts::new(
+            counts.main_unpadded_with_rot + counts.main_padding_with_rot,
+            counts.main_unpadded_no_rot + counts.main_padding_no_rot,
+            counts.interaction_cells_unpadded + counts.interaction_cells_padding,
+            counts.constraint_eval_buffers_unpadded + counts.constraint_eval_buffers_padding,
+        ));
         let labels = [("segment", segment.to_string())];
         metrics::counter!("metered_memory_bytes", &labels).absolute(memory.total as u64);
         metrics::counter!("metered_memory_unpadded_bytes", &labels)
             .absolute(memory.unpadded as u64);
         metrics::counter!("metered_memory_padding_bytes", &labels).absolute(padding as u64);
-        metrics::counter!("metered_interaction_memory_overhead_bytes", &labels)
-            .absolute(INTERACTION_MEMORY_OVERHEAD as u64);
+        metrics::counter!("metered_stacked_matrix_memory_bytes", &labels)
+            .absolute(estimate.stacked_matrix as u64);
+        metrics::counter!("metered_rs_code_matrix_memory_bytes", &labels)
+            .absolute(estimate.rs_code_matrix as u64);
+        metrics::counter!("metered_batch_constraint_memory_bytes", &labels)
+            .absolute(estimate.batch_constraint as u64);
+        metrics::counter!("metered_gkr_memory_bytes", &labels).absolute(estimate.gkr as u64);
+        metrics::counter!("metered_whir_memory_bytes", &labels).absolute(estimate.whir as u64);
+        metrics::counter!("metered_secondary_peak_memory_bytes", &labels)
+            .absolute(estimate.secondary_peak as u64);
     }
 
     fn emit_metered_air_metrics(&self, segment: &str, trace_heights: &[u32]) {
         let memory_config = self.config.memory_config;
 
-        for (air_id, ((((&height, &width), &interactions), &need_rot), air_name)) in trace_heights
-            .iter()
-            .zip(self.config.widths.iter())
-            .zip(self.config.interactions.iter())
-            .zip(self.config.need_rot.iter())
-            .zip(self.config.air_names.iter())
-            .enumerate()
+        for (air_id, row) in izip!(
+            trace_heights,
+            &self.config.widths,
+            &self.config.interactions,
+            &self.config.constraint_eval_buffers,
+            &self.config.air_names
+        )
+        .enumerate()
         {
+            let (&height, &width, &interactions, &constraint_eval_buffer, air_name) = row;
             let padded_height = next_power_of_two_or_zero(height as usize);
             let unpadded_height = height as usize;
             let padding_height = padded_height - unpadded_height;
@@ -783,15 +851,9 @@ impl SegmentationCtx {
             // One interaction cell is one metered row-interaction slot.
             let interaction_cells_unpadded = unpadded_height * interactions;
             let interaction_cells_padding = padding_height * interactions;
-            let main_secondary_unpadded =
-                memory_config.main_secondary_memory_bytes_for_rot(unpadded_cells, need_rot);
-            let main_secondary = memory_config
-                .main_secondary_memory_bytes_for_rot(unpadded_cells + padding_cells, need_rot);
-            let interaction_unpadded =
-                memory_config.interaction_memory_bytes_without_overhead(interaction_cells_unpadded);
-            let interaction_total = memory_config.interaction_memory_bytes_without_overhead(
-                interaction_cells_unpadded + interaction_cells_padding,
-            );
+            // One constraint eval cell is one zerocheck round0 intermediate slot.
+            let constraint_eval_cells_unpadded = unpadded_height * constraint_eval_buffer;
+            let constraint_eval_cells_padding = padding_height * constraint_eval_buffer;
 
             metrics::counter!("metered_rows_unpadded", &labels).absolute(height as u64);
             metrics::counter!("metered_rows_padding", &labels).absolute(padding_height as u64);
@@ -802,18 +864,14 @@ impl SegmentationCtx {
                 .absolute(interaction_cells_unpadded as u64);
             metrics::counter!("metered_interaction_cells_padding", &labels)
                 .absolute(interaction_cells_padding as u64);
+            metrics::counter!("metered_constraint_eval_cells_unpadded", &labels)
+                .absolute(constraint_eval_cells_unpadded as u64);
+            metrics::counter!("metered_constraint_eval_cells_padding", &labels)
+                .absolute(constraint_eval_cells_padding as u64);
             metrics::counter!("metered_main_memory_unpadded_bytes", &labels)
                 .absolute(memory_config.main_memory_bytes(unpadded_cells) as u64);
             metrics::counter!("metered_main_memory_padding_bytes", &labels)
                 .absolute(memory_config.main_memory_bytes(padding_cells) as u64);
-            metrics::counter!("metered_main_secondary_memory_unpadded_bytes", &labels)
-                .absolute(main_secondary_unpadded as u64);
-            metrics::counter!("metered_main_secondary_memory_padding_bytes", &labels)
-                .absolute((main_secondary - main_secondary_unpadded) as u64);
-            metrics::counter!("metered_interaction_memory_unpadded_bytes", &labels)
-                .absolute(interaction_unpadded as u64);
-            metrics::counter!("metered_interaction_memory_padding_bytes", &labels)
-                .absolute((interaction_total - interaction_unpadded) as u64);
         }
     }
 }
@@ -831,16 +889,22 @@ mod tests {
         let memory_config = ProvingMemoryConfig {
             base_field_size: 4,
             extension_degree: 4,
+            digest_size: 32,
             log_blowup: 1,
             l_skip: 4,
+            log_stacked_height: 8,
+            k_whir: 1,
             max_constraint_degree: 4,
+            cache_stacked_matrix: false,
             cache_rs_code_matrix: false,
+            zerocheck_save_memory: true,
         };
         let config = SegmentationConfig::new(
             vec!["air".to_string()],
             vec![1],
             vec![0],
             vec![false],
+            vec![0],
             limits,
             memory_config,
         );
@@ -873,6 +937,7 @@ mod tests {
             vec![2, 3, 5, 7],
             vec![1, 2, 3, 4],
             vec![false, true, false, true],
+            vec![0, 0, 0, 0],
             SegmentationLimits {
                 max_trace_height_bits: 11,
                 max_memory: usize::MAX,
@@ -881,10 +946,15 @@ mod tests {
             ProvingMemoryConfig {
                 base_field_size: 4,
                 extension_degree: 4,
+                digest_size: 32,
                 log_blowup: 1,
                 l_skip: 4,
+                log_stacked_height: 8,
+                k_whir: 1,
                 max_constraint_degree: 4,
+                cache_stacked_matrix: false,
                 cache_rs_code_matrix: false,
+                zerocheck_save_memory: true,
             },
         );
         SegmentationCtx::new(config, initial_heights, is_constant)

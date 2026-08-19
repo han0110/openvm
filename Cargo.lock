@@ -4751,8 +4751,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-codec-derive"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "proc-macro-crate 1.3.1",
  "proc-macro2",
@@ -4799,8 +4799,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-cpu-backend"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "cfg-if 1.0.1",
  "derive-new 0.7.0",
@@ -4824,8 +4824,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-cuda-backend"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "derive-new 0.7.0",
  "getset",
@@ -4851,8 +4851,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-cuda-builder"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "cc",
  "glob",
@@ -4860,8 +4860,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-cuda-common"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "bytesize",
  "ctor",
@@ -5673,8 +5673,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-stark-backend"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "cfg-if 1.0.1",
  "derivative",
@@ -5708,8 +5708,8 @@ dependencies = [
 
 [[package]]
 name = "openvm-stark-sdk"
-version = "2.0.0"
-source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.1.0-preview#77ed6b3bf7cd11a149b969ad56615de24d505485"
+version = "2.0.1"
+source = "git+https://github.com/han0110/stark-backend.git?branch=patch%2Fv2.0.1#36f71adbd04efd60ce5534c31bb5e03c3064152e"
 dependencies = [
  "dashmap",
  "derive-new 0.7.0",
