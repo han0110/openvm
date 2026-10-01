@@ -120,7 +120,7 @@ pub struct SegmentationState {
     mem_page_buf: Vec<PageTouch>,
     pv_page_buf: Vec<PageTouch>,
     deferral_page_buf: Vec<PageTouch>,
-    drained_mem_page_touches: Vec<PageTouch>,
+    pub drained_mem_page_touches: Vec<PageTouch>,
     address_height: usize,
 }
 

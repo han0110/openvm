@@ -115,6 +115,11 @@ pub struct EmitContext<'a> {
     checkpoint_pending_dynamic_slots: Option<String>,
     checkpoint_dynamic_schedule: bool,
     checkpoint_dynamic_residuals: bool,
+    /// PC of the instruction being emitted, which the profile hooks report.
+    pub(crate) pc: u64,
+    /// Sorted start PCs of the functions in a profile build, empty in every other build, which the
+    /// profile hooks use.
+    pub(crate) function_starts: &'a [u64],
 }
 
 impl<'a> EmitContext<'a> {
@@ -142,6 +147,8 @@ impl<'a> EmitContext<'a> {
             checkpoint_pending_dynamic_slots: None,
             checkpoint_dynamic_schedule: false,
             checkpoint_dynamic_residuals: false,
+            pc: 0,
+            function_starts: &[],
         }
     }
 
@@ -330,6 +337,9 @@ impl<'a> EmitContext<'a> {
         }
         self.count_checkpoint_slots(1);
         self.write_reg_direct(idx, &format!("(uint64_t)({val})"));
+        if idx == 2 {
+            self.profile_hook(&format!("RV_PROFILE_SP({:#x}, sp);", self.pc));
+        }
     }
 
     fn write_reg_direct(&mut self, idx: u8, val: &str) {
@@ -727,6 +737,13 @@ impl<'a> EmitContext<'a> {
         self.write_line(&format!("if (({count_expr}) != 0u) {{"));
         self.trace_chip(chip_idx, count_expr);
         self.write_line("}");
+    }
+
+    /// Emit a profile hook in a profile build, so that every other build stays unchanged.
+    pub(crate) fn profile_hook(&mut self, hook: &str) {
+        if !self.function_starts.is_empty() {
+            self.write_line(hook);
+        }
     }
 
     pub fn trace_page_access(&mut self, addr: &str, width: MemWidth, addr_space: PageAddressSpace) {

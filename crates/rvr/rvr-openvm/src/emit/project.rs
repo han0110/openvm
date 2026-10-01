@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write,
     fs, io,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -12,7 +13,7 @@ use rvr_openvm_lift::{ExtensionRegistry, TraceChipIndex};
 use rvr_state::NUM_REGS;
 
 use super::{
-    codegen::{emit_terminator, TermCtx},
+    codegen::{emit_terminator, profile_function_entry, TermCtx},
     context::{validate_chip_index, BlockAbi, EmitContext, EmitMode, InvalidChipIndex},
 };
 use crate::constants::constants_header;
@@ -341,6 +342,8 @@ pub struct CProject {
     pub native_debug_info: bool,
     /// Compile the generated C with trap-mode UBSan and bounds sanitizers.
     pub sanitize: bool,
+    /// Sorted start PCs of the functions, which the profile hooks of edges between functions use.
+    pub function_starts: Vec<u64>,
 }
 
 impl CProject {
@@ -362,6 +365,7 @@ impl CProject {
             num_airs: None,
             native_debug_info: false,
             sanitize: false,
+            function_starts: Vec::new(),
         }
     }
 
@@ -597,6 +601,12 @@ impl CProject {
     fn dispatch_table_size(text_start: u64, text_end: u64) -> usize {
         debug_assert!(text_end >= text_start);
         ((text_end - text_start) / 4 + 1) as usize
+    }
+
+    /// Whether the generated code reports profile hooks, which only a metered library with function
+    /// starts does.
+    fn profiles(&self) -> bool {
+        self.execution_kind == RvrExecutionKind::Metered && !self.function_starts.is_empty()
     }
 
     fn emit_mode_for_block(&self, block: &Block) -> EmitMode {
@@ -848,6 +858,17 @@ impl CProject {
 
         // Mode-specific tracing helpers include openvm_state.h internally.
         writeln!(h, "#include \"{trace_header}\"").unwrap();
+        if self.profiles() {
+            // A profile extension header can redefine the profile hooks.
+            for hook in [
+                "RV_PROFILE_JUMP(pc, target)",
+                "RV_PROFILE_SP(pc, value)",
+                "RV_PROFILE_EXIT()",
+                "RV_PROFILE_CHECK(end)",
+            ] {
+                writeln!(h, "#define {hook} ((void)0)").unwrap();
+            }
+        }
         writeln!(h).unwrap();
 
         // Block function type and dispatch table for indirect-jump tail calls.
@@ -975,6 +996,9 @@ impl CProject {
             chip_widths,
             self.num_airs,
         );
+        if self.profiles() {
+            ctx.function_starts = &self.function_starts;
+        }
         let mut body = String::new();
 
         if matches!(
@@ -1020,7 +1044,41 @@ impl CProject {
             )
             .unwrap();
         }
-        self.emit_per_block_chip_updates(&mut body, block)?;
+        // The rows of a function that starts inside the block go after its profile hook, so that
+        // the hook reports only the rows before it. A function starts at each instruction whose
+        // function differs from the one of the instruction before it.
+        let function_starts = ctx.function_starts;
+        let function = |pc: u64| function_starts.partition_point(|start| *start <= pc);
+        let terminator_pc =
+            (!matches!(block.terminator, Terminator::FallThrough)).then_some(block.terminator_pc);
+        let pcs: Vec<u64> = block
+            .instructions
+            .iter()
+            .map(|instr_at| instr_at.pc)
+            .chain(terminator_pc)
+            .collect();
+        let function_entries: Vec<(u64, u64)> = pcs
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .filter(|(previous_pc, pc)| function(*previous_pc) != function(*pc))
+            .collect();
+        let rows = |pc: u64| {
+            let next_entry = function_entries
+                .iter()
+                .map(|(_, entry)| *entry)
+                .find(|entry| *entry > pc);
+            pc..next_entry.unwrap_or(u64::MAX)
+        };
+        let enter_function = |body: &mut String, ctx: &mut EmitContext, pc: u64| {
+            let Some((previous_pc, _)) = function_entries.iter().find(|(_, entry)| *entry == pc)
+            else {
+                return Ok(());
+            };
+            profile_function_entry(ctx, *previous_pc, pc);
+            Self::emit_context_scope(body, ctx);
+            self.emit_per_block_chip_updates(body, block, rows(pc))
+        };
+        self.emit_per_block_chip_updates(&mut body, block, rows(block.start_pc))?;
 
         for instr_at in &block.instructions {
             self.emit_source_annotation(
@@ -1029,6 +1087,8 @@ impl CProject {
                 instr_at.instr.opname(),
                 instr_at.source_loc.as_ref(),
             );
+            enter_function(&mut body, &mut ctx, instr_at.pc)?;
+            ctx.pc = instr_at.pc;
             instr_at.instr.emit_c(&mut ctx);
             Self::emit_context_scope(&mut body, &mut ctx);
             body.push('\n');
@@ -1044,11 +1104,13 @@ impl CProject {
                 block.terminator.opname(),
                 block.terminator_source_loc.as_ref(),
             );
+            enter_function(&mut body, &mut ctx, block.terminator_pc)?;
         }
         let tc = TermCtx {
             valid_blocks,
             current_block: block.start_pc,
         };
+        ctx.pc = block.terminator_pc;
         emit_terminator(&mut ctx, &block.terminator, block.terminator_pc, &tc);
         Self::emit_context_scope(&mut body, &mut ctx);
 
@@ -1144,11 +1206,17 @@ impl CProject {
                 self.emit_segment_checkpoint(out, pc);
             }
             RvrExecutionKind::Metered => {
+                if self.profiles() {
+                    writeln!(out, "    RV_PROFILE_CHECK(0);").unwrap();
+                }
                 writeln!(
                     out,
                     "    check_counter = metered_checkpoint(state, check_counter);"
                 )
                 .unwrap();
+                if self.profiles() {
+                    writeln!(out, "    RV_PROFILE_CHECK(1);").unwrap();
+                }
             }
             _ => unreachable!(),
         }
@@ -1251,9 +1319,10 @@ impl CProject {
         writeln!(out, "        return;").unwrap();
     }
 
-    /// Sum the chip contributions for every instruction in `block` (body
-    /// instructions plus the real terminator instruction, if any) and emit a
-    /// batched metering update instead of per-instruction `trace_chip` calls.
+    /// Sum the chip contributions for every instruction in `block` whose PC is
+    /// in `pcs` (body instructions plus the real terminator instruction, if any)
+    /// and emit a batched metering update instead of per-instruction
+    /// `trace_chip` calls.
     ///
     /// Mode-dependent emission:
     ///   - Pure: nothing (chip tracking is a no-op).
@@ -1266,6 +1335,7 @@ impl CProject {
         &self,
         out: &mut String,
         block: &Block,
+        pcs: Range<u64>,
     ) -> Result<(), InvalidChipIndex> {
         if matches!(
             self.execution_kind,
@@ -1300,11 +1370,17 @@ impl CProject {
             }
             Ok::<(), InvalidChipIndex>(())
         };
-        for instr_at in &block.instructions {
+        for instr_at in block
+            .instructions
+            .iter()
+            .filter(|instr_at| pcs.contains(&instr_at.pc))
+        {
             add_base_row(&mut chip_counts, instr_at.pc)?;
             add_instruction_rows(&mut chip_counts, instr_at.instr.as_ref())?;
         }
-        if !matches!(block.terminator, Terminator::FallThrough) {
+        if !matches!(block.terminator, Terminator::FallThrough)
+            && pcs.contains(&block.terminator_pc)
+        {
             add_base_row(&mut chip_counts, block.terminator_pc)?;
             if let Terminator::Instruction { node, .. } = &block.terminator {
                 add_instruction_rows(&mut chip_counts, node.as_ref())?;

@@ -24,7 +24,10 @@ pub fn emit_terminator(ctx: &mut EmitContext, term: &Terminator, pc: u64, tc: &T
     let args = ctx.tail_call_args();
 
     match term.cfg_term(pc, next_pc) {
-        CfgTerm::FallThrough => emit_tail_call(ctx, next_pc, &args, tc),
+        CfgTerm::FallThrough => {
+            profile_edge(ctx, pc, next_pc);
+            emit_tail_call(ctx, next_pc, &args, tc);
+        }
         CfgTerm::Jump {
             link_dst,
             link_write,
@@ -36,6 +39,7 @@ pub fn emit_terminator(ctx: &mut EmitContext, term: &Terminator, pc: u64, tc: &T
             } else if link_write {
                 ctx.advance_timestamp(1);
             }
+            ctx.profile_hook(&jump_hook(pc, target));
             emit_tail_call(ctx, target, &args, tc);
         }
         CfgTerm::JumpIndirect {
@@ -71,6 +75,7 @@ pub fn emit_terminator(ctx: &mut EmitContext, term: &Terminator, pc: u64, tc: &T
                 ctx.advance_timestamp(1);
             }
             let target = indirect_target_expr(ctx, &base_value, offset, target_mask);
+            ctx.profile_hook(&format!("RV_PROFILE_JUMP({}, {target});", hex_u64(pc)));
             ctx.flush_preflight_local();
             ctx.write_line(&format!(
                 "if (unlikely(!rv_pc_is_dispatchable({target}))) {{"
@@ -95,15 +100,19 @@ pub fn emit_terminator(ctx: &mut EmitContext, term: &Terminator, pc: u64, tc: &T
                     ctx.read_var(lhs);
                     ctx.read_var(rhs);
                 }
-                emit_tail_call(ctx, if taken { target } else { next_pc }, &args, tc);
+                let successor = if taken { target } else { next_pc };
+                profile_edge(ctx, pc, successor);
+                emit_tail_call(ctx, successor, &args, tc);
                 return;
             }
             let lhs = ctx.read_var(lhs);
             let rhs = ctx.read_var(rhs);
             let cmp = branch_cond_expr(cond, width, &lhs, &rhs);
             ctx.write_line(&format!("if ({cmp}) {{"));
+            profile_edge(ctx, pc, target);
             emit_tail_call(ctx, target, &args, tc);
             ctx.write_line("}");
+            profile_edge(ctx, pc, next_pc);
             emit_tail_call(ctx, next_pc, &args, tc);
         }
         CfgTerm::Exit { code } => emit_exit(ctx, pc, code),
@@ -113,7 +122,14 @@ pub fn emit_terminator(ctx: &mut EmitContext, term: &Terminator, pc: u64, tc: &T
                 unreachable!("opaque control flow requires an instruction-owned terminator")
             };
             ctx.flush_preflight_local();
-            let branch_to = |target| static_tail_call(target, &args, tc.valid_blocks);
+            let function_starts = ctx.function_starts;
+            let branch_to = |target| {
+                let tail_call = static_tail_call(target, &args, tc.valid_blocks);
+                match edge_hook(function_starts, pc, target) {
+                    Some(hook) => format!("{hook} {tail_call}"),
+                    None => tail_call,
+                }
+            };
             node.emit_c_term(ctx, &branch_to);
         }
     }
@@ -137,6 +153,7 @@ fn indirect_target_expr(
 
 fn emit_exit(ctx: &mut EmitContext, pc: u64, code: u32) {
     ctx.sync_regs_to_state();
+    ctx.profile_hook("RV_PROFILE_EXIT();");
     ctx.write_line(&format!(
         "rv_set_status_at(state, {}, OPENVM_EXEC_TERMINATED, {code});",
         hex_u64(pc)
@@ -162,6 +179,33 @@ fn static_tail_call(target: u64, args: &str, valid_blocks: &HashSet<u64>) -> Str
     } else {
         format!("state->pc = 0x{target:016x}ull; [[clang::musttail]] return rv_trap({args});")
     }
+}
+
+/// Emit a profile hook on the edge from `pc` to `target` when the edge enters another function.
+fn profile_edge(ctx: &mut EmitContext, pc: u64, target: u64) {
+    if let Some(hook) = edge_hook(ctx.function_starts, pc, target) {
+        ctx.profile_hook(&hook);
+    }
+}
+
+/// Emit the profile hook of a fall-through inside a block from the instruction at `previous_pc`
+/// into the function of the instruction at `pc`. The host drains the page buffer, so the block
+/// saves its page locals before the hook and reloads them after it.
+pub(super) fn profile_function_entry(ctx: &mut EmitContext, previous_pc: u64, pc: u64) {
+    ctx.flush_page_locals();
+    ctx.profile_hook(&jump_hook(previous_pc, pc));
+    ctx.reload_page_locals();
+}
+
+/// The profile hook of the edge from `pc` to `target` when the edge enters another function.
+fn edge_hook(function_starts: &[u64], pc: u64, target: u64) -> Option<String> {
+    let function = |pc| function_starts.partition_point(|start| *start <= pc);
+    (function(pc) != function(target)).then(|| jump_hook(pc, target))
+}
+
+/// The profile hook of a jump from `pc` to `target`.
+fn jump_hook(pc: u64, target: u64) -> String {
+    format!("RV_PROFILE_JUMP({}, {});", hex_u64(pc), hex_u64(target))
 }
 
 fn emit_tail_call(ctx: &mut EmitContext, target: u64, args: &str, tc: &TermCtx<'_>) {

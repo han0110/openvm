@@ -592,6 +592,11 @@ fn compile_impl<F: PrimeField32>(
 
     let mut project = CProject::new(output_dir, &base_name, opts.execution_kind);
     project.pc_base = u64::from(exe.program.pc_base);
+    project.function_starts = exe
+        .fn_bounds
+        .keys()
+        .map(|start| u64::from(*start))
+        .collect();
 
     match opts.execution_kind {
         RvrExecutionKind::Pure

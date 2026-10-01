@@ -317,7 +317,7 @@ impl MemoryCtx {
     ///                + shared zero-filled hashes
     /// ```
     #[inline(always)]
-    pub(crate) fn apply_height_updates(&mut self, trace_heights: &mut [u32]) {
+    pub fn apply_height_updates(&mut self, trace_heights: &mut [u32]) {
         let mut leaves = self.pending_segment_leaves;
         let mut merkle_nodes = self.pending_segment_merkle_nodes;
         let mut first_touches = self.pending_first_touches;
